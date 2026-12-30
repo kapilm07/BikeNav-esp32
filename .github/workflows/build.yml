@@ -1,0 +1,26 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build without signing
+        run: |
+          xcodebuild -project BikeNav.xcodeproj -target BikeNav \
+            -sdk iphoneos -configuration Release \
+            SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -r build/Release-iphoneos/BikeNav.app Payload/
+          zip -r BikeNav.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BikeNav
+          path: BikeNav.ipa
