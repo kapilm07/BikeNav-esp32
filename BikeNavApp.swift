@@ -4,6 +4,7 @@ import MapKit
 import CoreLocation
 import CoreBluetooth
 import Combine
+import AVFoundation
 
 @main
 struct BikeNavApp: App {
@@ -15,11 +16,23 @@ struct OSM: Decodable {
     struct Way: Decodable { let geometry: [Point]?; let tags: [String: String]? }
     let elements: [Way]
 }
-struct Road { let pts: [MKMapPoint]; let major: Bool }
+struct Road { let pts: [MKMapPoint]; let major: Bool; let name: String? }
 
 @MainActor
 final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate,
-                 @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+                 @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate,
+                 @preconcurrency MKLocalSearchCompleterDelegate {
+    @Published var suggestions: [MKLocalSearchCompletion] = []
+    @Published var path: [MKPolyline] = []
+    @Published var voice = true
+    private let completer = MKLocalSearchCompleter()
+    private let speaker = AVSpeechSynthesizer()
+    private var spoken: Set<String> = []
+    private var lastFix: CLLocation?
+    private var shown = 0.0
+    private var offCount = 0
+    private var zoom = 0
+    private var pace = 0.25   // seconds per metre
     @Published var status = "Ready"
     @Published var linked = false
     @Published var results: [MKMapItem] = []
@@ -51,22 +64,39 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
         location.pausesLocationUpdatesAutomatically = false
         location.requestWhenInUseAuthorization()
         central = CBCentralManager(delegate: self, queue: nil)
+        completer.delegate = self
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .voicePrompt, options: .mixWithOthers)
+        Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.render() }
+        }
     }
 
-    func search(_ text: String) {
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = text
+    func suggest(_ text: String) {
         if let here = location.location {
-            request.region = MKCoordinateRegion(center: here.coordinate,
-                latitudinalMeters: 30000, longitudinalMeters: 30000)
+            completer.region = MKCoordinateRegion(center: here.coordinate, latitudinalMeters: 50000, longitudinalMeters: 50000)
         }
-        Task { results = (try? await MKLocalSearch(request: request).start())?.mapItems ?? [] }
+        if text.isEmpty { suggestions = [] } else { completer.queryFragment = text }
     }
+    func completerDidUpdateResults(_ c: MKLocalSearchCompleter) { suggestions = Array(c.results.prefix(6)) }
+
+    func find(_ completion: MKLocalSearchCompletion) async -> MKMapItem? {
+        try? await MKLocalSearch(request: MKLocalSearch.Request(completion: completion)).start().mapItems.first
+    }
+    // "11.6643, 78.1460"
+    func coordinate(_ text: String) -> MKMapItem? {
+        let n = text.split { ", ".contains($0) }.compactMap { Double($0) }
+        guard n.count == 2, abs(n[0]) <= 90, abs(n[1]) <= 180 else { return nil }
+        let item = MKMapItem(location: CLLocation(latitude: n[0], longitude: n[1]), address: nil)
+        item.name = "\(n[0]), \(n[1])"
+        return item
+    }
+    func zoomBy(_ d: Int) { zoom = max(-2, min(2, zoom + d)) }
 
     func go(to item: MKMapItem) {
         destination = item
         steps = []
-        results = []
+        path = []
+        spoken = []
         heading = nil
         lastRoute = .distantPast
         location.allowsBackgroundLocationUpdates = true
@@ -78,13 +108,14 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
     func stop() {
         destination = nil
         steps = []
+        path = []
         location.stopUpdatingLocation()
         status = "Stopped"
     }
 
     private func route(from here: CLLocation) {
         guard let dest = destination, !routing,
-              Date().timeIntervalSince(lastRoute) > 15 else { return }
+              Date().timeIntervalSince(lastRoute) > 6 else { return }
         routing = true
         lastRoute = Date()
         Task {
@@ -98,6 +129,10 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
                     guard destination == dest else { return }
                     steps = r.steps.filter { $0.polyline.pointCount > 1 && $0.distance > 0 }
                     index = 0
+                    offCount = 0
+                    spoken = []
+                    path = [r.polyline]
+                    pace = r.expectedTravelTime / max(1, r.distance)
                     status = type == .cycling ? "Navigating (cycling)" : "Navigating (road route)"
                     return
                 }
@@ -125,7 +160,8 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
             roads = osm.elements.compactMap { way in
                 guard let g = way.geometry else { return nil }
                 return Road(pts: g.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)) },
-                            major: big.contains(way.tags?["highway"] ?? ""))
+                            major: big.contains(way.tags?["highway"] ?? ""),
+                            name: way.tags?["name:en"] ?? way.tags?["name"] ?? way.tags?["ref"])
             }
             roadCenter = here
         }
@@ -134,42 +170,60 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
     func locationManager(_ manager: CLLocationManager, didUpdateLocations list: [CLLocation]) {
         guard let here = list.last, destination != nil,
               here.horizontalAccuracy >= 0, here.horizontalAccuracy < 50 else { return }
+        lastFix = here
         fetchRoads(here)
         guard !steps.isEmpty else { route(from: here); return }
-
-        var me = MKMapPoint(here.coordinate)
+        let me = MKMapPoint(here.coordinate)
         var current = measure(me, steps[index])
-        if index + 1 < steps.count {
-            let next = measure(me, steps[index + 1])
-            if current.left < 12 || (current.off > 25 && next.off < current.off - 10) {
-                index += 1
-                current = measure(me, steps[index])
+        // look a few steps ahead in case a short one was skipped
+        for i in (index + 1)..<max(index + 1, min(index + 4, steps.count)) {
+            let next = measure(me, steps[i])
+            if (i == index + 1 && current.left < 12) || (current.off > 20 && next.off < current.off - 10) {
+                index = i
+                current = measure(me, steps[i])
             }
         }
-        if current.off > 60 { route(from: here) }
-        if current.off < 20 { me = current.near }   // snap the arrow to the route
-        if here.speed > 1, here.course >= 0 {
-            heading = here.course
-        } else if heading == nil {
-            heading = bearing(points(steps[index]))
-        }
+        offCount = current.off > 40 ? offCount + 1 : 0
+        if offCount >= 3 { route(from: here) }
+        if here.speed > 1, here.course >= 0 { heading = here.course }
+        else if heading == nil { heading = bearing(points(steps[index])); shown = heading! }
 
-        var turn = 0.0
-        if index + 1 < steps.count {
-            turn = bearing(points(steps[index + 1]))
-                 - (bearing(points(steps[index]).reversed()) + 180)
-            while turn > 180 { turn -= 360 }
-            while turn < -180 { turn += 360 }
+        let text = steps[index].instructions
+        if current.left < 40 { say("\(index)near", text) }
+        else if current.left < 220 { say("\(index)far", "In \(Int(current.left / 10) * 10) metres, \(text)") }
+        if index == steps.count - 1 && current.left < 20 {
+            say("end", "You have arrived")
+            pending = []
+            render(arrived: true)
+            stop()
+            status = "Arrived"
         }
-        let arrived = index == steps.count - 1 && current.left < 20
-        let later = steps.dropFirst(index + 1).reduce(0) { $0 + $1.distance }
-        if pending.isEmpty || arrived {
-            let image = draw(me: me, latitude: here.coordinate.latitude, turn: turn,
-                             left: current.left, remain: current.left + later, arrived: arrived)
-            preview = image
-            send(image)
-        }
-        if arrived { stop(); status = "Arrived" }
+    }
+
+    private func say(_ key: String, _ text: String) {
+        guard voice, !text.isEmpty, spoken.insert(key).inserted else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        speaker.speak(AVSpeechUtterance(string: text))
+    }
+
+    // Runs about 3 times a second and predicts movement between GPS fixes
+    private func render(arrived: Bool = false) {
+        guard destination != nil, !steps.isEmpty, pending.isEmpty, let fix = lastFix else { return }
+        var me = MKMapPoint(fix.coordinate)
+        let m = measure(me, steps[index])
+        if m.off < 20 { me = m.near }
+        let speed = max(0, fix.speed)
+        let dt = speed > 1 ? min(1.5, Date().timeIntervalSince(fix.timestamp) + 0.25) : 0
+        let k = speed * dt * MKMapPointsPerMeterAtLatitude(fix.coordinate.latitude)
+        let target = heading ?? 0
+        me = MKMapPoint(x: me.x + sin(target * .pi / 180) * k, y: me.y - cos(target * .pi / 180) * k)
+        shown += (target - shown).remainder(dividingBy: 360) * 0.4
+        let left = max(0, m.left - speed * dt)
+        let remain = left + steps.dropFirst(index + 1).reduce(0) { $0 + $1.distance }
+        let image = draw(me: me, latitude: fix.coordinate.latitude, left: left,
+                         remain: remain, speed: speed, arrived: arrived)
+        preview = image
+        send(image)
     }
 
     private func points(_ step: MKRoute.Step) -> [MKMapPoint] {
@@ -215,18 +269,41 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
         return atan2(b.x - a.x, a.y - b.y) * 180 / .pi
     }
 
-    // MARK: The 320x240 picture
-    private func draw(me: MKMapPoint, latitude: Double, turn: Double,
-                      left: Double, remain: Double, arrived: Bool) -> UIImage {
+    private func turn(at i: Int) -> Double {
+        guard i + 1 < steps.count else { return 0 }
+        return (bearing(points(steps[i + 1])) - bearing(points(steps[i]).reversed()) - 180)
+            .remainder(dividingBy: 360)
+    }
+    private func icon(_ t: Double) -> String {
+        abs(t) > 150 ? "arrow.uturn.left" : t > 55 ? "arrow.turn.up.right" : t < -55 ? "arrow.turn.up.left"
+            : t > 20 ? "arrow.up.right" : t < -20 ? "arrow.up.left" : "arrow.up"
+    }
+    private func gap(_ p: MKMapPoint, _ a: MKMapPoint, _ b: MKMapPoint) -> Double {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / max(1e-9, dx * dx + dy * dy)))
+        return p.distance(to: MKMapPoint(x: a.x + t * dx, y: a.y + t * dy))
+    }
+
+    private func draw(me: MKMapPoint, latitude: Double, left: Double,
+                      remain: Double, speed: Double, arrived: Bool) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         format.preferredRange = .standard
-        let k = MKMetersPerMapPointAtLatitude(latitude) * 1.2   // 1.2 pixels per metre
-        let h = (heading ?? 0) * .pi / 180
+        // auto zoom: closer near turns, wider when fast. Taps shift it.
+        let auto = left < 80 ? 3 : speed > 8 ? 1 : 2
+        let scale = [0.5, 0.8, 1.2, 1.8, 2.6][max(0, min(4, auto + zoom))]
+        let k = MKMetersPerMapPointAtLatitude(latitude) * scale
+        let h = shown * .pi / 180
+        let hour = Calendar.current.component(.hour, from: Date())
+        let night = hour >= 18 || hour < 6
+        let land = UIColor(white: night ? 0.12 : 0.78, alpha: 1)
+        let casing = UIColor(white: night ? 0.05 : 0.45, alpha: 1)
+        let street = UIColor(white: night ? 0.38 : 1, alpha: 1)
+        let ink: UIColor = night ? .white : .black
         func screen(_ p: MKMapPoint) -> CGPoint {
             let dx = (p.x - me.x) * k, dy = (p.y - me.y) * k
-            return CGPoint(x: 160 + dx * cos(h) + dy * sin(h), y: 170 - dx * sin(h) + dy * cos(h))
+            return CGPoint(x: 160 + dx * cos(h) + dy * sin(h), y: 165 - dx * sin(h) + dy * cos(h))
         }
         func line(_ pts: [MKMapPoint], _ width: CGFloat, _ color: UIColor) {
             guard pts.count > 1 else { return }
@@ -239,65 +316,83 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
             color.setStroke()
             path.stroke()
         }
-        func text(_ s: String, _ rect: CGRect, _ size: CGFloat, _ color: UIColor) {
-            (s as NSString).draw(in: rect, withAttributes:
-                [.font: UIFont.boldSystemFont(ofSize: size), .foregroundColor: color])
+        func text(_ s: String, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ size: CGFloat, _ color: UIColor) {
+            let p = NSMutableParagraphStyle()
+            p.lineBreakMode = .byTruncatingTail
+            (s as NSString).draw(in: CGRect(x: x, y: y, width: w, height: size * 1.3), withAttributes:
+                [.font: UIFont.boldSystemFont(ofSize: size), .foregroundColor: color, .paragraphStyle: p])
         }
-        func fill(_ rect: CGRect, _ color: UIColor) { color.setFill(); UIRectFill(rect) }
+        func fill(_ r: CGRect, _ c: UIColor) { c.setFill(); UIRectFill(r) }
+        func symbol(_ name: String, _ r: CGRect) {
+            UIImage(systemName: name)?.withTintColor(.white).draw(in: r)
+        }
 
         return UIGraphicsImageRenderer(size: CGSize(width: 320, height: 240), format: format).image { _ in
-            fill(CGRect(x: 0, y: 0, width: 320, height: 240), UIColor(white: 0.88, alpha: 1))
-            for r in roads { line(r.pts, r.major ? 20 : 13, .gray) }
-            for r in roads { line(r.pts, r.major ? 16 : 9, r.major ? UIColor(red: 1, green: 0.88, blue: 0.5, alpha: 1) : .white) }
-            for s in steps.dropFirst(max(0, index - 1)) { line(points(s), 10, .systemBlue) }
-
-            if index + 1 < steps.count {   // white arrow showing the turn
-                let before = Array(head(points(steps[index]).reversed(), 22).reversed())
-                let arrow = before + head(points(steps[index + 1]), 22)
+            fill(CGRect(x: 0, y: 0, width: 320, height: 240), land)
+            for r in roads { line(r.pts, (r.major ? 18 : 12) + 3, casing) }
+            for r in roads { line(r.pts, r.major ? 18 : 12, r.major && !night ? UIColor(red: 1, green: 0.85, blue: 0.35, alpha: 1) : street) }
+            for s in steps.dropFirst(max(0, index - 1)) { line(points(s), 9, .systemBlue) }
+            if index + 1 < steps.count {
+                let arrow = Array(head(points(steps[index]).reversed(), 22).reversed()) + head(points(steps[index + 1]), 22)
                 line(arrow, 5, .white)
-                let tip = screen(arrow[arrow.count - 1]), prev = screen(arrow[arrow.count - 2])
-                let a = atan2(tip.y - prev.y, tip.x - prev.x)
-                let tri = UIBezierPath()
-                tri.move(to: CGPoint(x: tip.x + 10 * cos(a), y: tip.y + 10 * sin(a)))
-                tri.addLine(to: CGPoint(x: tip.x + 8 * cos(a + 2.2), y: tip.y + 8 * sin(a + 2.2)))
-                tri.addLine(to: CGPoint(x: tip.x + 8 * cos(a - 2.2), y: tip.y + 8 * sin(a - 2.2)))
+                let tip = screen(arrow[arrow.count - 1])
                 UIColor.white.setFill()
-                tri.fill()
+                UIBezierPath(ovalIn: CGRect(x: tip.x - 6, y: tip.y - 6, width: 12, height: 12)).fill()
             }
+            // street names, without overlaps
+            var used: [CGRect] = [], names = Set<String>()
+            var here = "", best = 30.0
+            for r in roads {
+                guard let name = r.name else { continue }
+                for i in 0..<max(0, r.pts.count - 1) {
+                    let d = gap(me, r.pts[i], r.pts[i + 1])
+                    if d < best { best = d; here = name }
+                    let a = screen(r.pts[i]), b = screen(r.pts[i + 1])
+                    let box = CGRect(x: (a.x + b.x) / 2 - 45, y: (a.y + b.y) / 2 - 8, width: 90, height: 15)
+                    if names.count < 5, !names.contains(name), box.minX > 0, box.maxX < 320,
+                       box.minY > 60, box.maxY < 195, !used.contains(where: { $0.intersects(box) }) {
+                        names.insert(name); used.append(box)
+                        fill(box, land.withAlphaComponent(0.85))
+                        text(name, box.minX + 2, box.minY, 86, 11, ink)
+                    }
+                }
+            }
+            let rider = UIBezierPath()
+            rider.move(to: CGPoint(x: 160, y: 150))
+            rider.addLine(to: CGPoint(x: 173, y: 179))
+            rider.addLine(to: CGPoint(x: 160, y: 171))
+            rider.addLine(to: CGPoint(x: 147, y: 179))
+            rider.close()
+            UIColor.white.setStroke(); rider.lineWidth = 4; rider.stroke()
+            UIColor.blue.setFill(); rider.fill()
 
-            // rider arrow
-            let me = UIBezierPath()
-            me.move(to: CGPoint(x: 160, y: 154))
-            me.addLine(to: CGPoint(x: 173, y: 184))
-            me.addLine(to: CGPoint(x: 160, y: 176))
-            me.addLine(to: CGPoint(x: 147, y: 184))
-            me.close()
-            UIColor.white.setStroke(); me.lineWidth = 4; me.stroke()
-            UIColor.blue.setFill(); me.fill()
+            fill(CGRect(x: 0, y: 0, width: 320, height: 56), UIColor(red: 0, green: 0.35, blue: 0.22, alpha: 1))
+            symbol(arrived ? "mappin" : icon(turn(at: index)), CGRect(x: 10, y: 10, width: 36, height: 36))
+            text(arrived ? "Arrived" : left >= 1000 ? String(format: "%.1f km", left / 1000) : "\(Int(left / 10) * 10) m",
+                 58, 2, 250, 25, .white)
+            let offRoute = offCount >= 3
+            text(offRoute ? "Rerouting..." : steps[index].instructions, 58, 34, 256, 15, .white)
+            if index + 2 < steps.count, steps[index + 1].distance < 150 {
+                text("then", 244, 8, 36, 13, .white)
+                symbol(icon(turn(at: index + 1)), CGRect(x: 284, y: 6, width: 24, height: 24))
+            }
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 6, y: 155, width: 42, height: 42)).fill()
+            text("\(Int(speed * 3.6))", speed * 3.6 < 9.5 ? 21 : 16, 159, 30, 18, .black)
+            text("km/h", 15, 180, 30, 10, .black)
 
-            // turn banner
-            fill(CGRect(x: 0, y: 0, width: 320, height: 58), UIColor(red: 0, green: 0.4, blue: 0.25, alpha: 1))
-            let name = abs(turn) > 150 ? "arrow.uturn.left" : turn > 55 ? "arrow.turn.up.right"
-                : turn < -55 ? "arrow.turn.up.left" : turn > 20 ? "arrow.up.right"
-                : turn < -20 ? "arrow.up.left" : "arrow.up"
-            UIImage(systemName: arrived ? "mappin" : name,
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 32, weight: .heavy))?
-                .withTintColor(.white).draw(in: CGRect(x: 10, y: 10, width: 38, height: 38))
-            let metres = Int(left / 10) * 10
-            text(arrived ? "Arrived" : metres >= 1000 ? String(format: "%.1f km", left / 1000) : "\(metres) m",
-                 CGRect(x: 60, y: 3, width: 255, height: 30), 25, .white)
-            text(steps.isEmpty ? "" : steps[index].instructions,
-                 CGRect(x: 60, y: 35, width: 255, height: 19), 15, .white)
-
-            fill(CGRect(x: 0, y: 214, width: 320, height: 26), .white)
-            text(String(format: "%.1f km left", remain / 1000), CGRect(x: 10, y: 217, width: 200, height: 22), 17, .black)
-            text("© OpenStreetMap", CGRect(x: 214, y: 222, width: 106, height: 14), 10, .darkGray)
+            fill(CGRect(x: 0, y: 202, width: 320, height: 38), night ? .black : .white)
+            let secs = remain * pace
+            let eta = Date().addingTimeInterval(secs).formatted(date: .omitted, time: .shortened)
+            text("\(Int(secs / 60) + 1) min  \(String(format: "%.1f", remain / 1000)) km  ETA \(eta)", 8, 204, 308, 16, ink)
+            text(here, 8, 224, 210, 11, ink)
+            text("© OpenStreetMap", 222, 226, 98, 9, .gray)
         }
     }
 
     // MARK: Bluetooth
     private func send(_ image: UIImage) {
-        guard let device, writer != nil, let jpg = image.jpegData(compressionQuality: 0.5),
+        guard let device, writer != nil, let jpg = image.jpegData(compressionQuality: 0.35),
               jpg.count < 30000 else { return }
         let size = device.maximumWriteValueLength(for: .withoutResponse) - 1
         pending = [Data([1, UInt8(jpg.count & 255), UInt8(jpg.count >> 8)])]
@@ -313,6 +408,10 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
         }
     }
     func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) { pump() }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        if let b = c.value?.first { zoomBy(b == 1 ? 1 : -1) }   // tap on the device screen
+    }
 
     func centralManagerDidUpdateState(_ c: CBCentralManager) {
         if c.state == .poweredOn { c.scanForPeripherals(withServices: [serviceID]) }
@@ -339,6 +438,7 @@ final class Nav: NSObject, ObservableObject, @preconcurrency CLLocationManagerDe
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
         writer = s.characteristics?.first { $0.uuid == charID }
         linked = writer != nil
+        if let writer { p.setNotifyValue(true, for: writer) }
     }
 }
 
@@ -346,27 +446,56 @@ struct ContentView: View {
     @StateObject private var nav = Nav()
     @State private var query = ""
     @State private var selected: MKMapItem?
+    @State private var camera: MapCameraPosition = .userLocation(followsHeading: true, fallback: .automatic)
+
+    private func choose(_ item: MKMapItem?) {
+        selected = item
+        nav.suggestions = []
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Text(nav.linked ? "Device connected" : "Searching for device...")
-                    Text(nav.status)
+                TextField("Search place or lat, lon", text: $query)
+                    .autocorrectionDisabled()
+                    .onChange(of: query) { nav.suggest(query) }
+                    .onSubmit { if let item = nav.coordinate(query) { choose(item) } }
+                if let item = nav.coordinate(query) {
+                    Button("Go to these coordinates") { choose(item) }
                 }
-                TextField("Where to?", text: $query)
-                    .onSubmit { selected = nil; nav.search(query) }
-                ForEach(nav.results, id: \.self) { item in
-                    Button(item.name ?? "Unknown") { selected = item; nav.results = [] }
+                ForEach(nav.suggestions, id: \.self) { s in
+                    Button { Task { choose(await nav.find(s)) } } label: {
+                        VStack(alignment: .leading) {
+                            Text(s.title)
+                            Text(s.subtitle).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if let selected {
-                    Text("Destination: \(selected.name ?? "")")
-                    Button("GO") { nav.go(to: selected) }.font(.title.bold())
-                    Button("Stop", role: .destructive) { nav.stop() }
+                    Text("To: \(selected.name ?? "")").bold()
+                    HStack {
+                        Button("GO") { nav.go(to: selected); camera = .userLocation(followsHeading: true, fallback: .automatic) }
+                            .buttonStyle(.borderedProminent)
+                        Spacer()
+                        Button("Stop", role: .destructive) { nav.stop() }.buttonStyle(.bordered)
+                    }
                 }
-                if let image = nav.preview {
-                    Image(uiImage: image).resizable().scaledToFit()
+                Map(position: $camera) {
+                    UserAnnotation()
+                    ForEach(nav.path, id: \.self) { MapPolyline($0).stroke(.blue, lineWidth: 6) }
+                    if let selected { Marker(item: selected) }
                 }
+                .mapControls { MapUserLocationButton(); MapCompass() }
+                .frame(height: 280)
+                HStack {
+                    Button("Zoom −") { nav.zoomBy(-1) }
+                    Spacer()
+                    Button("Zoom +") { nav.zoomBy(1) }
+                }.buttonStyle(.bordered)
+                Toggle("Voice guidance", isOn: $nav.voice)
+                Text(nav.linked ? "Device connected" : "Searching for device...")
+                Text(nav.status)
+                if let image = nav.preview { Image(uiImage: image).resizable().scaledToFit() }
             }
             .navigationTitle("BikeNav")
         }
