@@ -1,0 +1,18 @@
+name: BikeNav
+targets:
+  BikeNav:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources: [BikeNavApp.swift]
+    info:
+      path: Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSLocationWhenInUseUsageDescription: Needed to guide you along the route.
+        NSBluetoothAlwaysUsageDescription: Needed to send directions to the bike display.
+        UIBackgroundModes: [location, bluetooth-central]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bikenav.app
+        SWIFT_VERSION: "5.0"
