@@ -11,7 +11,7 @@ targets:
         UILaunchScreen: {}
         NSLocationWhenInUseUsageDescription: Needed to guide you along the route.
         NSBluetoothAlwaysUsageDescription: Needed to send directions to the bike display.
-        UIBackgroundModes: [location, bluetooth-central]
+        UIBackgroundModes: [location, bluetooth-central, audio]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bikenav.app
